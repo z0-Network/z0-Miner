@@ -14,9 +14,10 @@ pub mod endpoint;
 #[path = "miner/engines.rs"]
 pub mod engines;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
 use engine_cpu::{EngineRange, EngineStatus, JobIdCancelCheck, MinerEngine};
@@ -28,21 +29,34 @@ use tokio::sync::mpsc;
 use crate::nonce_with_prefix;
 use crate::proto::{self, PoolJob, PoolMessage};
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct ActiveJob {
     job_id: u64,
     pre_hash: [u8; 32],
     prefix: [u8; 32],
     share_target: U512,
+    connection_epoch: u64,
+    valid: AtomicBool,
 }
 
 impl ActiveJob {
-    fn parse(j: &PoolJob) -> Option<Self> {
+    fn parse(j: &PoolJob, connection_epoch: u64) -> Option<Self> {
         let share_target = U512::from_big_endian(&proto::hex64(&j.share_target)?);
         if share_target.is_zero() {
             return None;
         }
-        Some(Self { job_id: j.job_id, pre_hash: proto::hex32(&j.pre_hash)?, prefix: proto::hex32(&j.nonce_prefix)?, share_target })
+        Some(Self {
+            job_id: j.job_id,
+            pre_hash: proto::hex32(&j.pre_hash)?,
+            prefix: proto::hex32(&j.nonce_prefix)?,
+            share_target,
+            connection_epoch,
+            valid: AtomicBool::new(true),
+        })
+    }
+
+    fn same_work(&self, other: &Self) -> bool {
+        self.job_id == other.job_id && self.pre_hash == other.pre_hash && self.prefix == other.prefix && self.share_target == other.share_target
     }
 }
 
@@ -57,11 +71,26 @@ pub struct MinerStats {
 }
 
 struct Shared {
-    job: RwLock<Option<ActiveJob>>,
+    job: RwLock<Option<Arc<ActiveJob>>>,
     /// Bumped on every new job; engines cancel when it changes.
     generation: AtomicU64,
-    /// Set when the pool connection ends: workers leave.
+    /// Set when Workers is dropped: workers leave.
     stop: AtomicBool,
+}
+
+impl Shared {
+    fn set_job(&self, job: Option<Arc<ActiveJob>>) {
+        let mut active = self.job.write().unwrap();
+        // Publish the job and its generation under the same lock so a worker
+        // cannot tag an old job with the replacement's generation.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        *active = job;
+    }
+}
+
+struct Share {
+    job: Arc<ActiveJob>,
+    nonce: [u8; 64],
 }
 
 /// The worker threads, one per engine handle. They outlive pool connections: GPU engines bind
@@ -70,7 +99,8 @@ struct Shared {
 /// reconnect must reuse the same threads.
 pub struct Workers {
     shared: Arc<Shared>,
-    shares: mpsc::UnboundedReceiver<(u64, [u8; 64])>,
+    shares: mpsc::UnboundedReceiver<Share>,
+    connection_epoch: u64,
 }
 
 impl Workers {
@@ -81,13 +111,13 @@ impl Workers {
             let (shared, tx, stats) = (shared.clone(), share_tx.clone(), stats.clone());
             std::thread::spawn(move || worker(engine, shared, tx, stats));
         }
-        Self { shared, shares }
+        Self { shared, shares, connection_epoch: 0 }
     }
 
     /// No pool connection: stop searching and forget shares of the old connection's jobs.
     fn idle(&mut self) {
-        *self.shared.job.write().unwrap() = None;
-        self.shared.generation.fetch_add(1, Ordering::SeqCst);
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        self.shared.set_job(None);
         while self.shares.try_recv().is_ok() {}
     }
 }
@@ -99,7 +129,7 @@ impl Drop for Workers {
     }
 }
 
-fn worker(engine: Arc<dyn MinerEngine>, shared: Arc<Shared>, shares: mpsc::UnboundedSender<(u64, [u8; 64])>, stats: Arc<MinerStats>) {
+fn worker(engine: Arc<dyn MinerEngine>, shared: Arc<Shared>, shares: mpsc::UnboundedSender<Share>, stats: Arc<MinerStats>) {
     // Nonces per `search_range` call. The engines report their hash count only when a call
     // returns, so the range is searched in slices of about one second: the hashrate display
     // then follows the device instead of jumping between zero and a multiple.
@@ -108,8 +138,10 @@ fn worker(engine: Arc<dyn MinerEngine>, shared: Arc<Shared>, shares: mpsc::Unbou
         if shared.stop.load(Ordering::SeqCst) {
             return;
         }
-        let generation = shared.generation.load(Ordering::SeqCst);
-        let job = shared.job.read().unwrap().clone();
+        let (job, generation) = {
+            let active = shared.job.read().unwrap();
+            (active.clone(), shared.generation.load(Ordering::SeqCst))
+        };
         let Some(job) = job else {
             std::thread::sleep(Duration::from_millis(100));
             continue;
@@ -140,7 +172,7 @@ fn worker(engine: Arc<dyn MinerEngine>, shared: Arc<Shared>, shares: mpsc::Unbou
                     stats.hashes.fetch_add(bench::found_progress(start, candidate.nonce, hash_count), Ordering::Relaxed);
                     // Engines may only vary the low half; never send a nonce off the prefix.
                     if candidate.work[..32] == job.prefix {
-                        let _ = shares.send((job.job_id, candidate.work));
+                        let _ = shares.send(Share { job: job.clone(), nonce: candidate.work });
                     }
                     if candidate.nonce >= end {
                         break;
@@ -191,14 +223,29 @@ async fn session(workers: &mut Workers, pool: SocketAddr, fingerprint: &str, tok
     let mut inbox = proto::spawn_reader(recv);
     let shared = workers.shared.clone();
     let share_rx = &mut workers.shares;
+    let connection_epoch = workers.connection_epoch;
+    // Track identities while workers or queued shares still refer to them. Weak
+    // entries avoid retaining every job seen during a long-lived connection.
+    let mut jobs: HashMap<u64, Weak<ActiveJob>> = HashMap::new();
     loop {
         tokio::select! {
             msg = proto::next_message(&mut inbox) => match msg? {
-                PoolMessage::Job(j) => match ActiveJob::parse(&j) {
+                PoolMessage::Job(j) => match ActiveJob::parse(&j, connection_epoch) {
                     Some(job) => {
                         log::debug!("job {} prefix {}", job.job_id, &j.nonce_prefix[..16]);
-                        *shared.job.write().unwrap() = Some(job);
-                        shared.generation.fetch_add(1, Ordering::SeqCst);
+                        let previous = jobs.get(&job.job_id).and_then(Weak::upgrade);
+                        let job = match previous {
+                            Some(previous) if previous.same_work(&job) => previous,
+                            previous => {
+                                if let Some(previous) = previous {
+                                    previous.valid.store(false, Ordering::SeqCst);
+                                }
+                                Arc::new(job)
+                            }
+                        };
+                        jobs.retain(|_, job| job.strong_count() != 0);
+                        jobs.insert(job.job_id, Arc::downgrade(&job));
+                        shared.set_job(Some(job));
                     }
                     None => log::warn!("ignoring malformed job {}", j.job_id),
                 },
@@ -221,10 +268,19 @@ async fn session(workers: &mut Workers, pool: SocketAddr, fingerprint: &str, tok
                 }
                 other => anyhow::bail!("unexpected message from pool: {other:?}"),
             },
-            Some((job_id, nonce)) = share_rx.recv() => {
+            Some(share) = share_rx.recv() => {
+                // Older jobs on this connection can still earn credit. Discard
+                // only results from another connection or a reassigned job ID.
+                if share.job.connection_epoch != connection_epoch || !share.job.valid.load(Ordering::SeqCst) {
+                    continue;
+                }
                 stats.shares_sent.fetch_add(1, Ordering::Relaxed);
-                proto::write_message(&mut send, &PoolMessage::Share { job_id, nonce: hex::encode(nonce) }).await?;
+                proto::write_message(&mut send, &PoolMessage::Share { job_id: share.job.job_id, nonce: hex::encode(share.nonce) }).await?;
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "miner/tests.rs"]
+mod tests;
