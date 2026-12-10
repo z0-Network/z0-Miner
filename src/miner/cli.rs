@@ -157,7 +157,9 @@ struct BenchArgs {
     output: Option<PathBuf>,
 }
 
-fn engine_list(spec: &str, opts: &EngineOptions) -> anyhow::Result<(Vec<Built>, Vec<(EngineKind, String)>)> {
+type EngineList = (Vec<Built>, Vec<(EngineKind, String)>);
+
+fn engine_list(spec: &str, opts: &EngineOptions) -> anyhow::Result<EngineList> {
     let mut built = Vec::new();
     let mut unavailable = Vec::new();
     let spec = spec.to_ascii_lowercase();
@@ -279,7 +281,7 @@ fn devices(json: bool) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    println!("{:<6} {:<5} {:<8} {:<14} {:<8} {}", "engine", "index", "backend", "type", "default", "name");
+    println!("{:<6} {:<5} {:<8} {:<14} {:<8} name", "engine", "index", "backend", "type", "default");
     for d in &report.devices {
         println!("{:<6} {:<5} {:<8} {:<14} {:<8} {}  {}", d.engine.as_str(), d.index, d.backend, d.kind, if d.default { "yes" } else { "no" }, d.name, d.detail);
     }

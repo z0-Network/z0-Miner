@@ -6,7 +6,7 @@
 #   scripts/build.sh --windows   x86_64-pc-windows-gnu, z0-miner-<version>-windows-x86_64[-cuda].zip
 #
 # CUDA is loaded at run time, so no CUDA toolkit is needed to build. Windows CUDA archives carry
-# NVIDIA NVRTC from NVRTC_DIR (default: the CUDA 13.2 toolkit on C:), with NVIDIA's EULA.
+# NVIDIA NVRTC from NVRTC_DIR (the CUDA toolkit directory), with NVIDIA's EULA.
 # Set HEAVY to a wrapper command (for example a memory-capped scope) to run cargo under it.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +32,10 @@ if [ "$windows" = 1 ]; then
 fi
 
 export CARGO_INCREMENTAL=0
+for m in "$HOME=/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "${RUSTUP_HOME:-$HOME/.rustup}=/rustup" "$root=/z0-miner"; do
+    RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$m"
+done
+export RUSTFLAGS
 ${HEAVY:-} cargo build --release --locked --manifest-path "$root/Cargo.toml" \
     --no-default-features --features "$features" "${targs[@]}"
 
@@ -45,7 +49,7 @@ cp "$root/LICENSE" "$out/LICENSE"
 cp "$root/NOTICE" "$out/NOTICE"
 if [ "$windows" = 1 ]; then cp "$root/start/mine.bat" "$out/"; else install -m 755 "$root/start/mine.sh" "$out/"; fi
 if [ "$windows" = 1 ] && [ -n "$suffix" ]; then
-    nv="${NVRTC_DIR:-/mnt/c/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2}"
+    nv="${NVRTC_DIR:?set NVRTC_DIR to the CUDA toolkit directory with bin/x64/nvrtc64_*.dll}"
     cp "$nv"/bin/x64/nvrtc64_*.dll "$nv"/bin/x64/nvrtc-builtins64_*.dll "$out/"
     cp "$nv/EULA.txt" "$out/NVIDIA-EULA.txt"
 fi
@@ -54,7 +58,7 @@ if [ "$windows" = 1 ]; then
     (cd "$root/dist" && rm -f "$archive" && python3 -c 'import shutil,sys; shutil.make_archive(sys.argv[1], "zip", ".", sys.argv[1])' "$name")
 else
     archive="$name.tar.gz"
-    tar -C "$root/dist" -czf "$root/dist/$archive" "$name"
+    tar -C "$root/dist" --sort=name --owner=0 --group=0 --numeric-owner -cf - "$name" | gzip -9n > "$root/dist/$archive"
 fi
 (cd "$root/dist" && sha256sum "$archive" > "$archive.sha256")
 echo "built $root/dist/$archive (features: $features)"

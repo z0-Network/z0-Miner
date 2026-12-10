@@ -1,6 +1,6 @@
 [package]
 name = "z0-miner"
-version = "0.1.2"
+version = "1.0.0"
 edition = "2021"
 publish = false
 description = "z0 QPoW miner: Quantus-compatible work with the z0 commitment in the nonce (CPU, CUDA, wgpu)"
