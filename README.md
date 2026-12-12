@@ -16,6 +16,10 @@ Intel and NVIDIA cards through Vulkan, or on the CPU. Check the archive against 
    or pool worker ID (`z0w...`) after `ADDRESS=`.
 3. Run it. The miner connects to the z0 pool and the pool pays your address in Z0.
 
+Always start `mine.bat` or `mine.sh`. `z0-miner.exe` started on its own, for example by a
+double-click, only shows its help and closes. The pool site has the same steps:
+https://pool.z0.network
+
 ## Requirements
 
 | Card | Engine | Needs |
