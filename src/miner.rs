@@ -14,6 +14,7 @@ pub mod endpoint;
 #[path = "miner/engines.rs"]
 pub mod engines;
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -85,6 +86,47 @@ impl Shared {
         // cannot tag an old job with the replacement's generation.
         self.generation.fetch_add(1, Ordering::SeqCst);
         *active = job;
+    }
+}
+
+/// Repeated pool rejections with the same reason are logged once and then as a running total.
+/// One burst can mean thousands of identical warnings (an RTX 4090 run logged 3,630
+/// `rate limited` warnings in two bursts), which hides everything else in the log.
+struct RejectionLog {
+    counts: HashMap<String, u64>,
+}
+
+impl RejectionLog {
+    fn new() -> Self {
+        Self { counts: HashMap::new() }
+    }
+
+    /// Record one rejection. Returns the line to log, if any: the first rejection of a
+    /// reason, then the 100th, 1000th, and so on, so bursts collapse but a continuing
+    /// rejection stays visible at low volume.
+    fn observe(&mut self, reason: &str) -> Option<String> {
+        const MILESTONES: [u64; 6] = [100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000];
+        match self.counts.entry(reason.to_string()) {
+            Entry::Vacant(slot) => {
+                slot.insert(1);
+                Some(format!("share rejected: {reason}; further rejections with this reason are counted, not logged"))
+            }
+            Entry::Occupied(mut slot) => {
+                let count = slot.get_mut();
+                *count += 1;
+                MILESTONES.contains(count).then(|| format!("share rejected: {reason}; repeated for the {count}-th time on this connection"))
+            }
+        }
+    }
+
+    /// Totals to print when the connection ends; empty if nothing was suppressed.
+    fn summary(&self) -> Option<String> {
+        let mut parts: Vec<(&String, &u64)> = self.counts.iter().filter(|(_, count)| **count > 1).collect();
+        if parts.is_empty() {
+            return None;
+        }
+        parts.sort();
+        Some(format!("share rejections on this connection: {}", parts.iter().map(|(reason, count)| format!("\"{reason}\" x{count}")).collect::<Vec<_>>().join(", ")))
     }
 }
 
@@ -227,9 +269,28 @@ async fn session(workers: &mut Workers, pool: SocketAddr, fingerprint: &str, tok
     // Track identities while workers or queued shares still refer to them. Weak
     // entries avoid retaining every job seen during a long-lived connection.
     let mut jobs: HashMap<u64, Weak<ActiveJob>> = HashMap::new();
+    let mut rejections = RejectionLog::new();
+    let result = session_loop(&mut inbox, &mut send, &shared, share_rx, connection_epoch, &mut jobs, &mut rejections, stats).await;
+    if let Some(summary) = rejections.summary() {
+        log::info!("{summary}");
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn session_loop(
+    inbox: &mut tokio::sync::mpsc::Receiver<std::io::Result<PoolMessage>>,
+    send: &mut quinn::SendStream,
+    shared: &Shared,
+    share_rx: &mut mpsc::UnboundedReceiver<Share>,
+    connection_epoch: u64,
+    jobs: &mut HashMap<u64, Weak<ActiveJob>>,
+    rejections: &mut RejectionLog,
+    stats: Arc<MinerStats>,
+) -> anyhow::Result<()> {
     loop {
         tokio::select! {
-            msg = proto::next_message(&mut inbox) => match msg? {
+            msg = proto::next_message(&mut *inbox) => match msg? {
                 PoolMessage::Job(j) => match ActiveJob::parse(&j, connection_epoch) {
                     Some(job) => {
                         log::debug!("job {} prefix {}", job.job_id, &j.nonce_prefix[..16]);
@@ -254,7 +315,9 @@ async fn session(workers: &mut Workers, pool: SocketAddr, fingerprint: &str, tok
                         stats.shares_accepted.fetch_add(1, Ordering::Relaxed);
                     } else {
                         stats.shares_rejected.fetch_add(1, Ordering::Relaxed);
-                        log::warn!("share rejected: {}", reason.unwrap_or_default());
+                        if let Some(line) = rejections.observe(reason.as_deref().unwrap_or("")) {
+                            log::warn!("{line}");
+                        }
                     }
                     for f in found {
                         if f == "quantus" {
@@ -275,7 +338,7 @@ async fn session(workers: &mut Workers, pool: SocketAddr, fingerprint: &str, tok
                     continue;
                 }
                 stats.shares_sent.fetch_add(1, Ordering::Relaxed);
-                proto::write_message(&mut send, &PoolMessage::Share { job_id: share.job.job_id, nonce: hex::encode(share.nonce) }).await?;
+                proto::write_message(&mut *send, &PoolMessage::Share { job_id: share.job.job_id, nonce: hex::encode(share.nonce) }).await?;
             }
         }
     }
