@@ -3,6 +3,32 @@ use engine_cpu::{CancelCheck, EngineCandidate, FoundOrigin};
 use sha2::{Digest, Sha256};
 use std::sync::mpsc as sync;
 
+#[test]
+fn rejection_log_collapses_bursts_but_keeps_totals() {
+    let mut log = RejectionLog::new();
+    assert!(log.observe("rate limited").unwrap().contains("further rejections"));
+    for _ in 2..100 {
+        assert!(log.observe("rate limited").is_none());
+    }
+    assert!(log.observe("rate limited").unwrap().contains("100-th"));
+    for _ in 101..1000 {
+        assert!(log.observe("rate limited").is_none());
+    }
+    assert!(log.observe("rate limited").unwrap().contains("1000-th"));
+    assert!(log.observe("unknown or stale job").is_some());
+    let summary = log.summary().unwrap();
+    assert!(summary.contains("\"rate limited\" x1000"), "{summary}");
+    assert!(!summary.contains("stale"), "a single rejection is not suppressed: {summary}");
+}
+
+#[test]
+fn rejection_log_without_repeats_has_no_summary() {
+    let mut log = RejectionLog::new();
+    assert!(log.summary().is_none());
+    log.observe("rate limited");
+    assert!(log.summary().is_none());
+}
+
 // Hold a search across a job change, as can happen when a GPU launch completes
 // after cancellation. The test decides exactly when its result reaches the worker.
 struct Search {
